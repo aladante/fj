@@ -37,6 +37,7 @@ mod org_team;
 mod paging;
 pub mod pr;
 mod pr_args;
+pub(crate) mod pr_checks_watch;
 pub(crate) mod pr_comment;
 pub(crate) mod pr_fill;
 mod pr_inspect;
@@ -228,6 +229,18 @@ pub struct CompletionArgs {
 }
 
 pub use invocation::run;
+
+/// Cross-flag checks clap cannot express, run right after parsing so they
+/// fail as usage errors (exit 2) before any request goes out.
+pub fn validate(cli: &Cli) -> Result<(), clap::Error> {
+    if let Command::Pr(pr::PrCmd {
+        command: pr::PrSub::Checks(args),
+    }) = &cli.command
+    {
+        args.validate()?;
+    }
+    Ok(())
+}
 
 async fn dispatch(command: Command, host: Option<&str>) -> Result<()> {
     match command {

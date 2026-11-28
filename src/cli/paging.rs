@@ -128,7 +128,9 @@ fn pr_pages(sub: &pr::PrSub) -> bool {
         S::View(a) => !a.json && !a.web,
         // Diffs, commit lists, file lists, and check lists are read-only and
         // routinely longer than a screen.
-        S::Diff(a) | S::Commits(a) | S::Files(a) | S::Checks(a) => !a.json,
+        S::Diff(a) | S::Commits(a) | S::Files(a) => !a.json,
+        // A pager would hold a watch's progress back until the wait ends.
+        S::Checks(a) => !a.json && !a.watch,
         // `pr status` is a fixed three-section dashboard, not a long list.
         S::Status(_) => false,
         S::Create(_)

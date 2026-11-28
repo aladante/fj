@@ -6,6 +6,18 @@ All notable changes will be recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `fj pr checks N --watch` waits for every check on the pull request's head commit
+  and exits with how the wait ended: `0` all passed, `1` one failed or was cancelled,
+  `6` `--timeout` passed, `7` nothing reported within `--grace`. It fails fast,
+  counts skipped jobs as passing, judges reruns by their latest attempt, restarts
+  when the head moves, and retries server and network errors until the timeout.
+  A pass waits until no new run has appeared for `--grace`, so runs created after
+  the test merge are not missed.
+  `--json` carries an `outcome` field so a failed check is distinguishable from fj
+  itself failing. See `docs/exit-codes.md`.
+
 ## [0.8.4] - 2026-11-18
 
 ### Fixed

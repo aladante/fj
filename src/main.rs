@@ -59,6 +59,9 @@ async fn run_cli(argv: Vec<String>) -> ExitCode {
         Ok(cli) => cli,
         Err(err) => return handle_parse_outcome(err),
     };
+    if let Err(err) = cli::validate(&cli) {
+        return handle_parse_outcome(err);
+    }
     if let Err(err) = cli::run(cli).await {
         eprintln!(
             "{} {}",
@@ -99,6 +102,12 @@ fn error_exit_code(err: &anyhow::Error) -> u8 {
         .any(|cause| cause.is::<interrupt::Interrupted>())
     {
         return interrupt::EXIT_INTERRUPTED as u8;
+    }
+    if let Some(ended) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<cli::pr_checks_watch::WaitEnded>())
+    {
+        return ended.code;
     }
     let api = err
         .chain()

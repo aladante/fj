@@ -90,6 +90,24 @@ echo "== actions =="
 run "$FJ" workflow list -R "$TEST_REPO"
 run "$FJ" run list -R "$TEST_REPO" -L 5
 
+# A bounded wait on the newest pull request. Any outcome is fine (passed,
+# failed, timed out, nothing reported); what must hold is that the wait itself
+# works and says how it ended.
+pr=$("$FJ" api "/repos/$TEST_REPO/pulls?state=all&page=1&limit=1" --jq '.0.number' 2>/dev/null || true)
+if [[ "$pr" =~ ^[0-9]+$ ]]; then
+  printf '  • %s\n' "$FJ pr checks $pr -R $TEST_REPO --watch --json --timeout 20s"
+  rc=0
+  out=$("$FJ" pr checks "$pr" -R "$TEST_REPO" --watch --json --interval 5 --timeout 20s --grace 10s) || rc=$?
+  case "$rc" in
+    0 | 1 | 6 | 7) ;;
+    *) echo "pr checks --watch exited $rc" >&2; exit 1 ;;
+  esac
+  if ! grep -Eq '"outcome": "(success|failed|timeout|no_checks)"' <<<"$out"; then
+    echo "pr checks --watch did not report an outcome" >&2
+    exit 1
+  fi
+fi
+
 echo "== search =="
 run "$FJ" search repos "$TEST_REPO" -L 3
 run "$FJ" search issues "is:issue" -L 3

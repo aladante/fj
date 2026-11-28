@@ -44,8 +44,9 @@ pub enum PrSub {
     Commits(InspectArgs),
     /// Show the file change list for a pull request.
     Files(InspectArgs),
-    /// Show CI / commit status checks for a pull request's head SHA.
-    Checks(InspectArgs),
+    /// Show CI / commit status checks for a pull request's head SHA. With
+    /// `--watch`, wait for every check to finish and exit with its outcome.
+    Checks(ChecksArgs),
     /// Convert a draft pull request to ready-for-review.
     Ready(SimpleArgs),
     /// Add, edit, or delete a comment on a pull request.
@@ -376,6 +377,94 @@ pub struct InspectArgs {
     pub json: bool,
 }
 
+/// Args for `fj pr checks`. Without `--watch` this is a one-shot view, the
+/// same as the other inspect subcommands.
+#[derive(Debug, Args)]
+#[command(after_long_help = CHECKS_WATCH_HELP)]
+pub struct ChecksArgs {
+    #[command(flatten)]
+    pub r: RepoFlag,
+    /// Pull request number
+    pub number: u64,
+    /// Emit JSON instead of a table
+    #[arg(long)]
+    pub json: bool,
+    /// Wait until every check on the head commit finishes. Exits as soon as
+    /// one fails (unlike gh, fail-fast is always on)
+    #[arg(long)]
+    pub watch: bool,
+    /// Time between polls: seconds, or a duration such as 30s or 2m
+    #[arg(long, default_value = "10", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub interval: u64,
+    /// Give up after this long and exit 6 with the current summary
+    #[arg(long, default_value = "30m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub timeout: u64,
+    /// How long to wait for any check to appear before exiting 7. A pass also
+    /// waits this long after the last new run appeared, for late runs. Must
+    /// be shorter than --timeout
+    #[arg(long, default_value = "2m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub grace: u64,
+    /// Accepted for gh compatibility; `--watch` always fails fast
+    #[arg(long, hide = true, requires = "watch")]
+    pub fail_fast: bool,
+}
+
+impl ChecksArgs {
+    /// What clap cannot check on its own. A pass needs --grace with no new
+    /// run, so a --timeout no longer than --grace could never pass.
+    pub fn validate(&self) -> Result<(), clap::Error> {
+        if self.watch && self.timeout <= self.grace {
+            use clap::CommandFactory;
+            let show = crate::cli::pr_checks_watch::format_elapsed;
+            return Err(crate::cli::Cli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "--timeout ({}) must be longer than --grace ({}): a pass needs --grace with no new run",
+                    show(self.timeout as i64),
+                    show(self.grace as i64)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn inspect(self) -> InspectArgs {
+        InspectArgs {
+            r: self.r,
+            number: self.number,
+            json: self.json,
+        }
+    }
+}
+
+const CHECKS_WATCH_HELP: &str = "\
+With --watch, a check is every job of the newest Actions run per workflow and
+event on the head commit, plus commit statuses posted by anything other than
+this repository's Actions. Jobs are counted by id, so matrix legs that share
+a name are separate checks, and a rerun job counts by its latest attempt.
+Skipped jobs count as passing. If the head moves during the wait, the wait
+restarts on the new commit.
+
+A pass is reported only once the head has been watched for --grace and no new
+run or status has appeared for --grace, because Forgejo creates a pull
+request's runs after its test merge and a push run can be green before they
+exist. A failure is reported at once. If not every run for the commit could be
+read, the wait never reports a pass.
+
+Exit codes with --watch:
+  0  every check passed
+  1  a check failed or was cancelled (also fj's generic error; --json `outcome`
+     tells them apart)
+  6  --timeout passed with checks still pending
+  7  no check appeared within --grace
+  3, 4  the pull request was not found, or the token was refused
+
+Server errors, network failures and responses that are markup rather than JSON
+(a proxy's error page) are retried with backoff until --timeout; they never end
+the wait early. JSON that does not fit the expected shape ends it with exit 1.
+When Actions runs cannot be read (404 or 403), commit statuses are judged
+instead. --timeout must be longer than --grace.";
+
 #[derive(Debug, Args)]
 pub struct UpdateBranchArgs {
     #[command(flatten)]
@@ -397,7 +486,8 @@ pub async fn run(cmd: PrCmd, host: Option<&str>) -> Result<()> {
         PrSub::Diff(args) => pr_inspect::diff(args, host).await,
         PrSub::Commits(args) => pr_inspect::commits(args, host).await,
         PrSub::Files(args) => pr_inspect::files(args, host).await,
-        PrSub::Checks(args) => pr_inspect::checks(args, host).await,
+        PrSub::Checks(args) if args.watch => crate::cli::pr_checks_watch::run(args, host).await,
+        PrSub::Checks(args) => pr_inspect::checks(args.inspect(), host).await,
         PrSub::Ready(args) => ready(args, host).await,
         PrSub::Comment(args) => pr_comment::run(args, host).await,
         PrSub::Attach(args) => attach(args, host).await,
@@ -1239,6 +1329,33 @@ fn detect_current_branch() -> Option<String> {
 mod tests {
     use super::*;
     use crate::api::pull::Branch;
+
+    fn checks(argv: &[&str]) -> ChecksArgs {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            crate::cli::Command::Pr(PrCmd {
+                command: PrSub::Checks(args),
+            }) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_timeout_no_longer_than_grace_is_a_usage_error() {
+        for timeout in ["2m", "90s"] {
+            let err = checks(&["fj", "pr", "checks", "1", "--watch", "--timeout", timeout])
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("--timeout"), "{err}");
+        }
+        checks(&["fj", "pr", "checks", "1", "--watch", "--timeout", "121"])
+            .validate()
+            .unwrap();
+        checks(&["fj", "pr", "checks", "1"]).validate().unwrap();
+    }
 
     fn br(label: &str, r: &str) -> Branch {
         Branch {

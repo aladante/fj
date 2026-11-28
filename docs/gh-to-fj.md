@@ -81,6 +81,7 @@ called out.
 | _(no equivalent)_                 | `fj pr attach N FILE...`          | Uploads attachments and appends links to the description. |
 | `gh pr diff N`                    | `fj pr diff N`                    | Raw unified diff.                               |
 | `gh pr checks N`                  | `fj pr checks N`                  | A `REQUIRED` column marks the checks the base branch's rule requires (`?` when the rule cannot be read), and a required check that has not reported gets its own row. |
+| `gh pr checks N --watch`          | `fj pr checks N --watch`          | Fail-fast is always on (`--fail-fast` is accepted and ignored). Adds `--timeout` (exit 6) and `--grace` (exit 7 when nothing reports); `--interval` takes seconds or `30s`/`2m`. See [exit codes](exit-codes.md#fj-pr-checks---watch). |
 | `gh pr ready N`                   | `fj pr ready N`                   |                                                 |
 | `gh pr comment N --body B`        | `fj pr comment N --body B`        | Also `fj pr comment edit ID` / `delete ID`, and `--edit-last` / `--create-or-edit` for idempotent status comments. |
 | `gh pr update-branch N`           | `fj pr update-branch N`           | `--style merge` (default) or `rebase`.          |
