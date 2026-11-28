@@ -485,13 +485,16 @@ fn api_status(err: &anyhow::Error) -> Option<StatusCode> {
         .map(|e| e.status)
 }
 
-/// Only a missing PR or repository and a refused token end the wait early.
-/// Server errors, rate limits, network trouble, a response that does not
-/// decode (often a proxy's error page) and a lost later page of runs are
-/// retried until the timeout, since a CI wait is exactly when a server is
-/// busiest.
+/// Only a missing PR or repository, a refused token and JSON that does not fit
+/// the expected shape end the wait early. Server errors, rate limits, network
+/// trouble, a body that is markup rather than JSON (often a proxy's error
+/// page) and a lost later page of runs are retried until the timeout, since a
+/// CI wait is exactly when a server is busiest. A JSON body that fails to
+/// decode is a schema mismatch, which no retry will fix.
 fn is_fatal(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<RunPageLost>().is_some() {
+    if err.downcast_ref::<RunPageLost>().is_some()
+        || err.downcast_ref::<crate::client::NonJsonBody>().is_some()
+    {
         return false;
     }
     match api_status(err) {
@@ -499,8 +502,7 @@ fn is_fatal(err: &anyhow::Error) -> bool {
         Some(status) => status.is_client_error(),
         None => !err.chain().any(|c| {
             c.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| !e.is_builder())
-                || c.is::<serde_json::Error>()
+                .is_some_and(|e| !e.is_builder() && !e.is_decode())
         }),
     }
 }
@@ -965,9 +967,15 @@ mod tests {
         assert!(!is_fatal(&api(502)));
         assert!(!is_fatal(&api(429)));
         assert!(!is_fatal(&api(404).context(RunPageLost)));
-        let decode = serde_json::from_str::<u8>("<html>").unwrap_err();
+        let markup = serde_json::from_str::<u8>("<html>").unwrap_err();
         assert!(!is_fatal(
-            &anyhow::Error::new(decode).context("decoding JSON response")
+            &anyhow::Error::new(markup)
+                .context(crate::client::NonJsonBody)
+                .context("decoding JSON response")
+        ));
+        let schema = serde_json::from_str::<u8>("{}").unwrap_err();
+        assert!(is_fatal(
+            &anyhow::Error::new(schema).context("decoding JSON response")
         ));
         assert!(is_fatal(&anyhow::anyhow!("no repository")));
     }
@@ -1515,11 +1523,57 @@ mod tests {
             .with_priority(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("Bad gateway", "text/html; charset=utf-8"),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
         mount_runs(&server, serde_json::json!([sha_run(1, "a.yml", "success")])).await;
         mount_jobs(&server, 1, one_job(10, "success")).await;
         let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 200)).await;
         assert!(fatal.is_none(), "{fatal:?}");
         assert_eq!(report.outcome, Outcome::Success);
+        let runs_reads = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/actions/runs"))
+            .count();
+        assert!(runs_reads >= 3, "both markup bodies were retried");
+    }
+
+    #[tokio::test]
+    async fn json_that_does_not_fit_the_schema_fails_fast() {
+        let server = server_with_pr(SHA).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"workflow_runs": "not a list"})),
+            )
+            .mount(&server)
+            .await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 200)).await;
+        let err = fatal.expect("a schema mismatch ends the wait");
+        assert_eq!(report.outcome, Outcome::Error);
+        assert!(err.chain().any(|c| c.is::<serde_json::Error>()), "{err:?}");
+        assert_eq!(crate::error_exit_code(&err), 1);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().ends_with("/actions/runs"))
+                .count(),
+            1,
+            "not retried"
+        );
     }
 
     #[tokio::test]

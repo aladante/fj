@@ -41,7 +41,7 @@ use crate::config::hosts::AuthKind;
 use crate::fjord;
 
 pub use capability::{Capability, Flavor, ServerInfo, Support};
-pub use error::ApiError;
+pub use error::{ApiError, NonJsonBody};
 pub use pagination::Page;
 pub use proxy::{PatTransport, ProxyCredential, ProxyMode};
 
@@ -797,10 +797,22 @@ impl Client {
         let res = self
             .request(method, path, query, body_value.as_ref())
             .await?;
-        ensure_success(res)
-            .await?
-            .json()
-            .await
+        let res = ensure_success(res).await?;
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = res.bytes().await.context("reading the response body")?;
+        serde_json::from_slice(&bytes)
+            .map_err(|err| {
+                let err = anyhow::Error::new(err);
+                if error::looks_like_markup(content_type.as_deref(), &bytes) {
+                    err.context(NonJsonBody)
+                } else {
+                    err
+                }
+            })
             .context("decoding JSON response")
     }
 

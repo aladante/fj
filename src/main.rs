@@ -59,6 +59,9 @@ async fn run_cli(argv: Vec<String>) -> ExitCode {
         Ok(cli) => cli,
         Err(err) => return handle_parse_outcome(err),
     };
+    if let Err(err) = cli::validate(&cli) {
+        return handle_parse_outcome(err);
+    }
     if let Err(err) = cli::run(cli).await {
         eprintln!(
             "{} {}",

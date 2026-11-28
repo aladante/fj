@@ -230,6 +230,18 @@ pub struct CompletionArgs {
 
 pub use invocation::run;
 
+/// Cross-flag checks clap cannot express, run right after parsing so they
+/// fail as usage errors (exit 2) before any request goes out.
+pub fn validate(cli: &Cli) -> Result<(), clap::Error> {
+    if let Command::Pr(pr::PrCmd {
+        command: pr::PrSub::Checks(args),
+    }) = &cli.command
+    {
+        args.validate()?;
+    }
+    Ok(())
+}
+
 async fn dispatch(command: Command, host: Option<&str>) -> Result<()> {
     match command {
         Command::Auth(cmd) => auth::run(cmd, host).await,

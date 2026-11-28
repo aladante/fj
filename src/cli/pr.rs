@@ -400,7 +400,8 @@ pub struct ChecksArgs {
     #[arg(long, default_value = "30m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
     pub timeout: u64,
     /// How long to wait for any check to appear before exiting 7. A pass also
-    /// waits this long after the last new run appeared, for late runs
+    /// waits this long after the last new run appeared, for late runs. Must
+    /// be shorter than --timeout
     #[arg(long, default_value = "2m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
     pub grace: u64,
     /// Accepted for gh compatibility; `--watch` always fails fast
@@ -409,6 +410,24 @@ pub struct ChecksArgs {
 }
 
 impl ChecksArgs {
+    /// What clap cannot check on its own. A pass needs --grace with no new
+    /// run, so a --timeout no longer than --grace could never pass.
+    pub fn validate(&self) -> Result<(), clap::Error> {
+        if self.watch && self.timeout <= self.grace {
+            use clap::CommandFactory;
+            let show = crate::cli::pr_checks_watch::format_elapsed;
+            return Err(crate::cli::Cli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "--timeout ({}) must be longer than --grace ({}): a pass needs --grace with no new run",
+                    show(self.timeout as i64),
+                    show(self.grace as i64)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn inspect(self) -> InspectArgs {
         InspectArgs {
             r: self.r,
@@ -427,7 +446,7 @@ Skipped jobs count as passing. If the head moves during the wait, the wait
 restarts on the new commit.
 
 A pass is reported only once the head has been watched for --grace and no new
-run or status has appeared for another --grace, because Forgejo creates a pull
+run or status has appeared for --grace, because Forgejo creates a pull
 request's runs after its test merge and a push run can be green before they
 exist. A failure is reported at once. If not every run for the commit could be
 read, the wait never reports a pass.
@@ -440,9 +459,11 @@ Exit codes with --watch:
   7  no check appeared within --grace
   3, 4  the pull request was not found, or the token was refused
 
-Server errors, network failures and responses that do not decode are retried
-with backoff until --timeout; they never end the wait early. When Actions runs
-cannot be read (404 or 403), commit statuses are judged instead.";
+Server errors, network failures and responses that are markup rather than JSON
+(a proxy's error page) are retried with backoff until --timeout; they never end
+the wait early. JSON that does not fit the expected shape ends it with exit 1.
+When Actions runs cannot be read (404 or 403), commit statuses are judged
+instead. --timeout must be longer than --grace.";
 
 #[derive(Debug, Args)]
 pub struct UpdateBranchArgs {
@@ -1308,6 +1329,33 @@ fn detect_current_branch() -> Option<String> {
 mod tests {
     use super::*;
     use crate::api::pull::Branch;
+
+    fn checks(argv: &[&str]) -> ChecksArgs {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            crate::cli::Command::Pr(PrCmd {
+                command: PrSub::Checks(args),
+            }) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_timeout_no_longer_than_grace_is_a_usage_error() {
+        for timeout in ["2m", "90s"] {
+            let err = checks(&["fj", "pr", "checks", "1", "--watch", "--timeout", timeout])
+                .validate()
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("--timeout"), "{err}");
+        }
+        checks(&["fj", "pr", "checks", "1", "--watch", "--timeout", "121"])
+            .validate()
+            .unwrap();
+        checks(&["fj", "pr", "checks", "1"]).validate().unwrap();
+    }
 
     fn br(label: &str, r: &str) -> Branch {
         Branch {
