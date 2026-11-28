@@ -46,22 +46,28 @@ and other shipping marketplaces.
 This `claude/` directory is the source of truth, inside the fj repo at
 [rasterhub.com/rasterstate/fj](https://rasterhub.com/rasterstate/fj).
 
-A mirror lives at
-[github.com/rasterandstate/fj-claude-plugin](https://github.com/rasterandstate/fj-claude-plugin),
-synced from this directory. To cut a new version:
+The published plugin lives at
+[rasterhub.com/rasterstate/fj-claude-plugin](https://rasterhub.com/rasterstate/fj-claude-plugin),
+synced from this directory. That is the canonical plugin repo.
+[github.com/rasterandstate/fj-claude-plugin](https://github.com/rasterandstate/fj-claude-plugin)
+is a GitHub copy, currently synced by hand (CLS-1329), so each sync
+pushes to both. To cut a new version:
 
 1. Bump `version` in `.claude-plugin/plugin.json` here.
 2. Update SKILL.md if new fj commands or workflows exist.
 3. Commit + push the fj repo.
-4. Sync the contents of `claude/` over to the mirror repo and tag it:
+4. Sync the contents of `claude/` over to the plugin repo, tag it, and
+   push to rasterhub and then to the GitHub copy:
 
    ```sh
-   # From the fj repo root:
+   # From the fj repo root, with a clone of the rasterhub plugin repo:
    rsync -av --delete --exclude=.git --exclude=LICENSE --exclude=.gitignore claude/ /path/to/fj-claude-plugin/
    cd /path/to/fj-claude-plugin
-   git commit -am "sync from fj vX.Y.Z"
+   git add -A
+   git commit -m "sync from fj vX.Y.Z"
    git tag vX.Y.Z
-   git push origin main vX.Y.Z
+   git push origin main vX.Y.Z    # rasterhub, canonical
+   git push git@github.com:rasterandstate/fj-claude-plugin.git main vX.Y.Z    # GitHub copy, by hand for now
    ```
 
 ## License
