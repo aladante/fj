@@ -34,6 +34,7 @@ mod workflow_logs;
 mod workflow_rerun;
 mod workflow_run;
 mod workflow_secrets;
+mod workflow_sha;
 mod workflow_view;
 
 use anyhow::{anyhow, Result};

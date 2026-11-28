@@ -100,6 +100,12 @@ fn error_exit_code(err: &anyhow::Error) -> u8 {
     {
         return interrupt::EXIT_INTERRUPTED as u8;
     }
+    if let Some(ended) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<cli::pr_checks_watch::WaitEnded>())
+    {
+        return ended.code;
+    }
     let api = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<client::ApiError>());

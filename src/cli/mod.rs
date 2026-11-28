@@ -37,6 +37,7 @@ mod org_team;
 mod paging;
 pub mod pr;
 mod pr_args;
+pub(crate) mod pr_checks_watch;
 pub(crate) mod pr_comment;
 pub(crate) mod pr_fill;
 mod pr_inspect;

@@ -44,8 +44,9 @@ pub enum PrSub {
     Commits(InspectArgs),
     /// Show the file change list for a pull request.
     Files(InspectArgs),
-    /// Show CI / commit status checks for a pull request's head SHA.
-    Checks(InspectArgs),
+    /// Show CI / commit status checks for a pull request's head SHA. With
+    /// `--watch`, wait for every check to finish and exit with its outcome.
+    Checks(ChecksArgs),
     /// Convert a draft pull request to ready-for-review.
     Ready(SimpleArgs),
     /// Add, edit, or delete a comment on a pull request.
@@ -376,6 +377,64 @@ pub struct InspectArgs {
     pub json: bool,
 }
 
+/// Args for `fj pr checks`. Without `--watch` this is a one-shot view, the
+/// same as the other inspect subcommands.
+#[derive(Debug, Args)]
+#[command(after_long_help = CHECKS_WATCH_HELP)]
+pub struct ChecksArgs {
+    #[command(flatten)]
+    pub r: RepoFlag,
+    /// Pull request number
+    pub number: u64,
+    /// Emit JSON instead of a table
+    #[arg(long)]
+    pub json: bool,
+    /// Wait until every check on the head commit finishes. Exits as soon as
+    /// one fails (unlike gh, fail-fast is always on)
+    #[arg(long)]
+    pub watch: bool,
+    /// Time between polls: seconds, or a duration such as 30s or 2m
+    #[arg(long, default_value = "10", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub interval: u64,
+    /// Give up after this long and exit 6 with the current summary
+    #[arg(long, default_value = "30m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub timeout: u64,
+    /// How long to wait for any check to appear before exiting 7
+    #[arg(long, default_value = "2m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
+    pub grace: u64,
+    /// Accepted for gh compatibility; `--watch` always fails fast
+    #[arg(long, hide = true, requires = "watch")]
+    pub fail_fast: bool,
+}
+
+impl ChecksArgs {
+    pub fn inspect(self) -> InspectArgs {
+        InspectArgs {
+            r: self.r,
+            number: self.number,
+            json: self.json,
+        }
+    }
+}
+
+const CHECKS_WATCH_HELP: &str = "\
+With --watch, a check is every job of the newest Actions run per workflow and
+event on the head commit, plus commit statuses posted by anything other than
+this repository's Actions. Reruns count by their latest attempt. Skipped jobs
+count as passing. If the head moves during the wait, the wait restarts on the
+new commit.
+
+Exit codes with --watch:
+  0  every check passed
+  1  a check failed or was cancelled (also fj's generic error; --json `outcome`
+     tells them apart)
+  6  --timeout passed with checks still pending
+  7  no check appeared within --grace
+  3, 4  the pull request was not found, or the token was refused
+
+Server errors and network failures while polling are retried with backoff
+until --timeout; they never end the wait early.";
+
 #[derive(Debug, Args)]
 pub struct UpdateBranchArgs {
     #[command(flatten)]
@@ -397,7 +456,8 @@ pub async fn run(cmd: PrCmd, host: Option<&str>) -> Result<()> {
         PrSub::Diff(args) => pr_inspect::diff(args, host).await,
         PrSub::Commits(args) => pr_inspect::commits(args, host).await,
         PrSub::Files(args) => pr_inspect::files(args, host).await,
-        PrSub::Checks(args) => pr_inspect::checks(args, host).await,
+        PrSub::Checks(args) if args.watch => crate::cli::pr_checks_watch::run(args, host).await,
+        PrSub::Checks(args) => pr_inspect::checks(args.inspect(), host).await,
         PrSub::Ready(args) => ready(args, host).await,
         PrSub::Comment(args) => pr_comment::run(args, host).await,
         PrSub::Attach(args) => attach(args, host).await,
