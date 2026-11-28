@@ -57,7 +57,7 @@ synced from this directory. To cut a new version:
 
    ```sh
    # From the fj repo root:
-   rsync -av --delete --exclude=.git claude/ /path/to/fj-claude-plugin/
+   rsync -av --delete --exclude=.git --exclude=LICENSE --exclude=.gitignore claude/ /path/to/fj-claude-plugin/
    cd /path/to/fj-claude-plugin
    git commit -am "sync from fj vX.Y.Z"
    git tag vX.Y.Z
