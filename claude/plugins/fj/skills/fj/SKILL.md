@@ -94,12 +94,15 @@ fj pr list -R foo/bar --json --json-fields number,title,head.label
 ### Auto-pagination
 
 `fj api --paginate` follows `Link: rel=next` and concatenates results.
-List commands default to `-L 30`, and the server may cap a large `-L`.
-Pass `--paginate` to fetch every page:
+`pr`, `issue`, `release` and `repo` list default to `-L 30`, and the server
+may cap a large `-L`. Pass `--paginate` to fetch every page:
 
 ```sh
 fj pr list -R foo/bar --state all --paginate --json --json-fields number,title
 ```
+
+`run list` defaults to 20 and also takes `--paginate`. `status` defaults to
+20, and `search` defaults to 20 with a maximum of 50; neither paginates.
 
 ### Body input
 
@@ -157,7 +160,7 @@ fj release view v1.2.3 --json
 ### Follow a CI run
 
 ```sh
-fj run list --branch my-branch --json --json-fields run_number,status,conclusion
+fj run list --branch my-branch --json --json-fields run_number,status
 fj run watch 1234 --exit-status                     # stream logs; nonzero unless success
 fj run view 1234 --log-failed                       # only the steps that failed
 fj run rerun 1234 --failed                          # failed jobs and their dependents

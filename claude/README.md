@@ -46,22 +46,35 @@ and other shipping marketplaces.
 This `claude/` directory is the source of truth, inside the fj repo at
 [rasterhub.com/rasterstate/fj](https://rasterhub.com/rasterstate/fj).
 
-A mirror lives at
-[github.com/rasterandstate/fj-claude-plugin](https://github.com/rasterandstate/fj-claude-plugin),
-synced from this directory. To cut a new version:
+The published plugin lives at
+[rasterhub.com/rasterstate/fj-claude-plugin](https://rasterhub.com/rasterstate/fj-claude-plugin),
+synced from this directory. That is the canonical plugin repo.
+[github.com/rasterandstate/fj-claude-plugin](https://github.com/rasterandstate/fj-claude-plugin)
+is a GitHub copy, currently synced by hand (CLS-1329), so each sync
+pushes to both. To sync a change:
 
-1. Bump `version` in `.claude-plugin/plugin.json` here.
+1. There is no version to bump. Neither `plugin.json` nor
+   `marketplace.json` has a `version` field (it was dropped on purpose),
+   so a release is marked only by a tag on the plugin repo, `v0.1.0`
+   today. Only the first commit there is tagged, and later syncs went
+   out untagged. So a sync doesn't need a tag; tag when the skill
+   changes materially.
 2. Update SKILL.md if new fj commands or workflows exist.
 3. Commit + push the fj repo.
-4. Sync the contents of `claude/` over to the mirror repo and tag it:
+4. Sync the contents of `claude/` over to the plugin repo and push to
+   rasterhub and then to the GitHub copy. Add the tag lines only for a
+   tagged release:
 
    ```sh
-   # From the fj repo root:
-   rsync -av --delete --exclude=.git claude/ /path/to/fj-claude-plugin/
+   # From the fj repo root, with a clone of the rasterhub plugin repo:
+   rsync -av --delete --exclude=.git --exclude=LICENSE --exclude=.gitignore claude/ /path/to/fj-claude-plugin/
    cd /path/to/fj-claude-plugin
-   git commit -am "sync from fj vX.Y.Z"
-   git tag vX.Y.Z
-   git push origin main vX.Y.Z
+   git add -A
+   git commit -m "sync from fj <short sha>"
+   git push origin main    # rasterhub, canonical
+   git push git@github.com:rasterandstate/fj-claude-plugin.git main    # GitHub copy, by hand for now
+   # tagged release only:
+   git tag vX.Y.Z && git push origin vX.Y.Z && git push git@github.com:rasterandstate/fj-claude-plugin.git vX.Y.Z
    ```
 
 ## License
