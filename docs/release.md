@@ -131,12 +131,9 @@ codesign -dvv fj-v0.1.4-darwin-aarch64/fj 2>&1 | grep -E 'Authority|TeamIdentifi
 
 The release workflow attaches a rendered `fj.rb` as a release asset.
 
-The tap currently lives in two places that are out of sync:
-`rasterhub.com/rasterstate/homebrew-tap` and
-`github.com/rasterandstate/homebrew-tap`. Their `main` branches carry different
-fj versions, and nothing copies one to the other. Which one is canonical, and
-how the other follows it, is tracked in CLS-1329. Until that is settled, update
-both.
+The canonical tap is `rasterhub.com/rasterstate/homebrew-tap`.
+`github.com/rasterandstate/homebrew-tap` is a GitHub copy, currently synced by
+hand (CLS-1329). Until a push mirror exists, push each release to both.
 
 ```sh
 brew tap rasterandstate/tap https://rasterhub.com/rasterstate/homebrew-tap
@@ -144,17 +141,19 @@ brew install fj
 ```
 
 The tap is updated by hand after each release: copy the rendered `fj.rb` asset
-into `Formula/fj.rb` on the tap, commit it as `fj X.Y.Z` and push.
+into `Formula/fj.rb` on the canonical tap, commit it as `fj X.Y.Z` and push,
+then push the same commit to the GitHub copy.
 
 ```sh
-git clone <tap-url> homebrew-tap
+git clone https://rasterhub.com/rasterstate/homebrew-tap.git
 curl -fsSL https://rasterhub.com/rasterstate/fj/releases/download/vX.Y.Z/fj.rb \
   -o homebrew-tap/Formula/fj.rb
 cd homebrew-tap && git commit -am "fj X.Y.Z" && git push
+git push git@github.com:rasterandstate/homebrew-tap.git main   # GitHub copy, by hand for now
 ```
 
-Then check that each copy of the tap serves the new release. This step has
-been missed before, so don't skip it:
+Then check that both copies of the tap serve the new release. This step has
+been missed before, so keep running it for both until the push mirror exists:
 
 ```sh
 for tap in https://rasterhub.com/rasterstate/homebrew-tap \
