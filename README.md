@@ -65,8 +65,13 @@ sudo mv fj-v0.8.4-linux-x86_64/fj /usr/local/bin/fj
 **From source** (any platform with a current Rust toolchain):
 
 ```sh
-cargo install --git https://rasterhub.com/rasterstate/fj --tag v0.8.4
+CARGO_REGISTRIES_FJORD_INDEX=sparse+https://rasterhub.com/api/packages/rasterstate/cargo/ \
+  cargo install --git https://rasterhub.com/rasterstate/fj --tag v0.8.4
 ```
+
+fj depends on `fjord-core` from the `fjord` Cargo registry. The repo's
+`.cargo/config.toml` names that registry, but `cargo install --git` doesn't
+read it, so the variable tells cargo where the index is. No token is needed.
 
 Windows compiles but is untested. [File an issue](https://rasterhub.com/rasterstate/fj/issues/new) if you try it.
 

@@ -131,9 +131,9 @@ codesign -dvv fj-v0.1.4-darwin-aarch64/fj 2>&1 | grep -E 'Authority|TeamIdentifi
 
 The release workflow attaches a rendered `fj.rb` as a release asset.
 
-The canonical tap is `rasterhub.com/rasterstate/homebrew-tap` (self-hosted);
-`github.com/rasterandstate/homebrew-tap` is a downstream push-mirror, so the
-install command does not depend on GitHub:
+The canonical tap is `rasterhub.com/rasterstate/homebrew-tap`.
+`github.com/rasterandstate/homebrew-tap` is a GitHub copy, currently synced by
+hand (CLS-1329). Until a push mirror exists, push each release to both.
 
 ```sh
 brew tap rasterandstate/tap https://rasterhub.com/rasterstate/homebrew-tap
@@ -141,14 +141,32 @@ brew install fj
 ```
 
 The tap is updated by hand after each release: copy the rendered `fj.rb` asset
-onto the canonical tap and push.
+into `Formula/fj.rb` on the canonical tap, commit it as `fj X.Y.Z` and push,
+then push the same commit to the GitHub copy.
 
 ```sh
 git clone https://rasterhub.com/rasterstate/homebrew-tap.git
 curl -fsSL https://rasterhub.com/rasterstate/fj/releases/download/vX.Y.Z/fj.rb \
   -o homebrew-tap/Formula/fj.rb
-cd homebrew-tap && git commit -am "fj X.Y.Z" && git push   # push-mirror carries it to GitHub
+cd homebrew-tap && git commit -am "fj X.Y.Z" && git push
+git push git@github.com:rasterandstate/homebrew-tap.git main   # GitHub copy, by hand for now
 ```
+
+Then check that both copies of the tap serve the new release. This step has
+been missed before, so keep running it for both until the push mirror exists:
+
+```sh
+for tap in https://rasterhub.com/rasterstate/homebrew-tap \
+           https://github.com/rasterandstate/homebrew-tap; do
+  d=$(mktemp -d) && git clone -q --depth 1 "$tap" "$d"
+  printf '%s %s\n' "$(sed -n 's/^ *version "\(.*\)"/\1/p' "$d/Formula/fj.rb")" "$tap"
+  rm -rf "$d"
+done
+```
+
+Each line should print `X.Y.Z`. To check that the hashes match the release,
+compare every `sha256` in `Formula/fj.rb` with the release's `SHA256SUMS`
+asset.
 
 (Open issue: automate the bump via a tap-side Forgejo Action that polls
 `/releases/latest` and commits the new formula.)
