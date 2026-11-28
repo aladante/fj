@@ -122,8 +122,9 @@ cargo build --release
 ./target/release/fj man -o ./man
 ```
 
-No cargo-dist or Homebrew tap yet. Binary lives at `target/release/fj`;
-symlink into a user-level bin dir.
+Binary lives at `target/release/fj`; symlink into a user-level bin dir.
+Released builds and the Homebrew tap are covered in the README and
+`docs/release.md`.
 
 ## License
 

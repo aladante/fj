@@ -131,9 +131,12 @@ codesign -dvv fj-v0.1.4-darwin-aarch64/fj 2>&1 | grep -E 'Authority|TeamIdentifi
 
 The release workflow attaches a rendered `fj.rb` as a release asset.
 
-The canonical tap is `rasterhub.com/rasterstate/homebrew-tap` (self-hosted);
-`github.com/rasterandstate/homebrew-tap` is a downstream push-mirror, so the
-install command does not depend on GitHub:
+The tap currently lives in two places that are out of sync:
+`rasterhub.com/rasterstate/homebrew-tap` and
+`github.com/rasterandstate/homebrew-tap`. Their `main` branches carry different
+fj versions, and nothing copies one to the other. Which one is canonical, and
+how the other follows it, is tracked in CLS-1329. Until that is settled, update
+both.
 
 ```sh
 brew tap rasterandstate/tap https://rasterhub.com/rasterstate/homebrew-tap
@@ -141,14 +144,30 @@ brew install fj
 ```
 
 The tap is updated by hand after each release: copy the rendered `fj.rb` asset
-onto the canonical tap and push.
+into `Formula/fj.rb` on the tap, commit it as `fj X.Y.Z` and push.
 
 ```sh
-git clone https://rasterhub.com/rasterstate/homebrew-tap.git
+git clone <tap-url> homebrew-tap
 curl -fsSL https://rasterhub.com/rasterstate/fj/releases/download/vX.Y.Z/fj.rb \
   -o homebrew-tap/Formula/fj.rb
-cd homebrew-tap && git commit -am "fj X.Y.Z" && git push   # push-mirror carries it to GitHub
+cd homebrew-tap && git commit -am "fj X.Y.Z" && git push
 ```
+
+Then check that each copy of the tap serves the new release. This step has
+been missed before, so don't skip it:
+
+```sh
+for tap in https://rasterhub.com/rasterstate/homebrew-tap \
+           https://github.com/rasterandstate/homebrew-tap; do
+  d=$(mktemp -d) && git clone -q --depth 1 "$tap" "$d"
+  printf '%s %s\n' "$(sed -n 's/^ *version "\(.*\)"/\1/p' "$d/Formula/fj.rb")" "$tap"
+  rm -rf "$d"
+done
+```
+
+Each line should print `X.Y.Z`. To check that the hashes match the release,
+compare every `sha256` in `Formula/fj.rb` with the release's `SHA256SUMS`
+asset.
 
 (Open issue: automate the bump via a tap-side Forgejo Action that polls
 `/releases/latest` and commits the new formula.)
