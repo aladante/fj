@@ -6,7 +6,7 @@
 //! Only the newest run per workflow and event counts, so a run that was
 //! cancelled because a newer push superseded it does not fail the wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -122,9 +122,12 @@ fn latest_runs(runs: Vec<ShaRun>) -> Vec<ShaRun> {
     out
 }
 
-/// One row per job, latest attempt only. A run with no jobs yet becomes one
-/// row of its own so a run that could not queue (a workflow error) still
-/// fails the wait, and one still being set up keeps it pending.
+/// One row per job. Forgejo reruns a job in place (same id, higher
+/// `attempt`), so the job id is the key: two jobs that share a name, such as
+/// matrix legs, are two checks. A repeated id keeps its latest attempt. A run
+/// with no jobs yet becomes one row of its own so a run that could not queue
+/// (a workflow error) still fails the wait, and one still being set up keeps
+/// it pending.
 fn job_rows(run: &ShaRun, jobs: Vec<WorkflowRunJob>) -> Vec<Row> {
     let base = Row {
         name: String::new(),
@@ -141,8 +144,11 @@ fn job_rows(run: &ShaRun, jobs: Vec<WorkflowRunJob>) -> Vec<Row> {
     };
     let mut latest: Vec<WorkflowRunJob> = Vec::new();
     for job in jobs {
-        match latest.iter_mut().find(|kept| kept.name == job.name) {
-            Some(kept) if (kept.attempt, kept.id) < (job.attempt, job.id) => *kept = job,
+        match latest
+            .iter_mut()
+            .find(|kept| job.id > 0 && kept.id == job.id)
+        {
+            Some(kept) if kept.attempt < job.attempt => *kept = job,
             Some(_) => {}
             None => latest.push(job),
         }
@@ -194,6 +200,20 @@ fn status_rows(statuses: &[CommitStatus], owner: &str, name: &str, actions: bool
             task_id: None,
         })
         .collect()
+}
+
+/// What a check is, for noticing that a new one appeared: its run, or the
+/// context of a commit status. Jobs inside a known run do not count as new.
+fn arrival_key(row: &Row) -> String {
+    match (row.source, row.run_id) {
+        ("actions", Some(id)) => format!("run:{id}"),
+        ("actions", None) => format!(
+            "run:{}:{}",
+            row.workflow.as_deref().unwrap_or(""),
+            row.event.as_deref().unwrap_or("")
+        ),
+        _ => format!("status:{}", row.name),
+    }
 }
 
 /// Fail fast on any failed check; succeed only when there is at least one
@@ -339,8 +359,8 @@ impl Report {
         .into())
     }
 
-    pub fn print_text(&self) {
-        println!("{}", output::bold(&self.headline()));
+    pub fn text(&self) -> String {
+        let mut out = format!("{}\n", output::bold(&self.headline()));
         if !self.checks.is_empty() {
             let rows: Vec<Vec<String>> = self
                 .checks
@@ -362,14 +382,15 @@ impl Report {
                     ]
                 })
                 .collect();
-            print!(
-                "{}",
-                output::render_table(&["STATUS", "CHECK", "RUN", "ELAPSED"], &rows)
-            );
+            out.push_str(&output::render_table(
+                &["STATUS", "CHECK", "RUN", "ELAPSED"],
+                &rows,
+            ));
         }
         for note in &self.notes {
-            println!("note: {note}");
+            out.push_str(&format!("note: {note}\n"));
         }
+        out
     }
 }
 
@@ -378,6 +399,21 @@ struct Snapshot {
     rows: Vec<Row>,
     actions_unavailable: bool,
     awaiting_approval: bool,
+    /// Not every run for the head was read (page cap, or a server that
+    /// ignores the commit filter), so an unread run could still fail.
+    incomplete: bool,
+}
+
+/// A later page of the run list could not be read. Its status alone (404 or
+/// 403) would end the wait, but the first page already answered, so the
+/// route exists and the next poll gets another try.
+#[derive(Debug)]
+struct RunPageLost;
+
+impl std::fmt::Display for RunPageLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a later page of the run list could not be read")
+    }
 }
 
 /// Jobs of runs already finished, which cannot change any more.
@@ -392,14 +428,27 @@ async fn poll(
 ) -> Result<Snapshot> {
     let pr = api::pull::get(client, owner, name, number).await?;
     let sha = pr.head.sha;
-    let runs = api::workflow::runs_for_sha(client, owner, name, &sha, RUN_PAGES).await?;
+    // Page 1 answering 404 or 403 is reported as `unavailable`, so a 404 or
+    // 403 here came from a later page.
+    let runs = api::workflow::runs_for_sha(client, owner, name, &sha, RUN_PAGES)
+        .await
+        .map_err(|err| match api_status(&err) {
+            Some(StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => err.context(RunPageLost),
+            _ => err,
+        })?;
     let mut rows = Vec::new();
     let mut awaiting_approval = false;
     for run in latest_runs(runs.runs) {
         let finished = state_of(run.outcome()) != State::Pending;
-        if let Some(cached) = settled.get(&run.id) {
-            rows.extend(cached.iter().cloned());
-            continue;
+        // A finished run's jobs cannot change, but a rerun puts the same run
+        // back to pending, so the cache is only trusted for a finished run.
+        if finished {
+            if let Some(cached) = settled.get(&run.id) {
+                rows.extend(cached.iter().cloned());
+                continue;
+            }
+        } else {
+            settled.remove(&run.id);
         }
         awaiting_approval |= run.need_approval && !finished;
         let jobs = match api::workflow::jobs_for_run(client, owner, name, run.id).await {
@@ -426,6 +475,7 @@ async fn poll(
         rows,
         actions_unavailable: runs.unavailable,
         awaiting_approval,
+        incomplete: !runs.complete,
     })
 }
 
@@ -436,15 +486,21 @@ fn api_status(err: &anyhow::Error) -> Option<StatusCode> {
 }
 
 /// Only a missing PR or repository and a refused token end the wait early.
-/// Server errors, rate limits and network trouble are retried until the
-/// timeout, since a CI wait is exactly when a server is busiest.
+/// Server errors, rate limits, network trouble, a response that does not
+/// decode (often a proxy's error page) and a lost later page of runs are
+/// retried until the timeout, since a CI wait is exactly when a server is
+/// busiest.
 fn is_fatal(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<RunPageLost>().is_some() {
+        return false;
+    }
     match api_status(err) {
         Some(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => false,
         Some(status) => status.is_client_error(),
         None => !err.chain().any(|c| {
             c.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| !e.is_decode() && !e.is_builder())
+                .is_some_and(|e| !e.is_builder())
+                || c.is::<serde_json::Error>()
         }),
     }
 }
@@ -502,6 +558,7 @@ struct Context<'a> {
     has_workflows: Option<bool>,
     actions_unavailable: bool,
     awaiting_approval: bool,
+    incomplete: bool,
     last_error: Option<&'a str>,
 }
 
@@ -518,8 +575,13 @@ fn notes(cx: &Context<'_>) -> Vec<String> {
     }
     if cx.actions_unavailable {
         out.push(
-            "Actions is not available for this repository; only commit statuses were read".into(),
+            "Actions runs could not be read for this repository (not enabled, or not visible to this token); only commit statuses were read".into(),
         );
+    }
+    if cx.incomplete {
+        out.push(format!(
+            "not every run for {at} could be read (more than {RUN_PAGES} pages, or the server ignored the commit filter); a run that was not read could still fail, so the wait does not report success"
+        ));
     }
     if cx.rows.is_empty() && matches!(cx.outcome, Outcome::NoChecks | Outcome::Timeout) {
         out.push(match cx.has_workflows {
@@ -579,6 +641,12 @@ pub async fn wait(
     let mut failures: u32 = 0;
     let mut last_error: Option<String> = None;
     let mut last_line = String::new();
+    // Runs and statuses seen on the current head, and when the last new one
+    // appeared. Forgejo creates a pull_request run only after its test merge,
+    // so a push run can be green before the others exist.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut last_arrival = started;
+    let mut said_quiet = false;
 
     let (outcome, fatal) = loop {
         match poll(client, owner, name, number, &mut settled).await {
@@ -588,6 +656,9 @@ pub async fn wait(
                 if let Some(prev) = last.as_ref().filter(|p| p.sha != snap.sha) {
                     restarts += 1;
                     head_since = Instant::now();
+                    last_arrival = head_since;
+                    seen.clear();
+                    said_quiet = false;
                     settled.clear();
                     if cfg.progress {
                         eprintln!(
@@ -609,8 +680,33 @@ pub async fn wait(
                         last_line = line;
                     }
                 }
-                let verdict = judge(&snap.rows);
-                let empty_past_grace = snap.rows.is_empty() && head_since.elapsed() >= cfg.grace;
+                for key in snap.rows.iter().map(arrival_key) {
+                    if seen.insert(key) {
+                        last_arrival = Instant::now();
+                    }
+                }
+                // Success needs the head to have been watched for --grace and
+                // no new run or status for another --grace, so a run that
+                // has not been created yet cannot be missed.
+                let quiet =
+                    head_since.elapsed() >= cfg.grace && last_arrival.elapsed() >= cfg.grace;
+                let verdict = match judge(&snap.rows) {
+                    Some(Outcome::Success) if snap.incomplete => None,
+                    Some(Outcome::Success) if !quiet => {
+                        if cfg.progress && !said_quiet {
+                            eprintln!(
+                                "{}: every check passed; waiting {} for late runs",
+                                short(&snap.sha),
+                                format_elapsed(cfg.grace.as_secs() as i64)
+                            );
+                            said_quiet = true;
+                        }
+                        None
+                    }
+                    verdict => verdict,
+                };
+                let empty_past_grace =
+                    snap.rows.is_empty() && !snap.incomplete && head_since.elapsed() >= cfg.grace;
                 last = Some(snap);
                 if let Some(outcome) = verdict {
                     break (outcome, None);
@@ -635,14 +731,15 @@ pub async fn wait(
         tokio::time::sleep(backoff(interval, failures).min(deadline - now)).await;
     };
 
-    let (sha, mut rows, actions_unavailable, awaiting_approval) = match last {
+    let (sha, mut rows, actions_unavailable, awaiting_approval, incomplete) = match last {
         Some(s) => (
             Some(s.sha),
             s.rows,
             s.actions_unavailable,
             s.awaiting_approval,
+            s.incomplete,
         ),
-        None => (None, Vec::new(), false, false),
+        None => (None, Vec::new(), false, false, false),
     };
     fill_elapsed(client, owner, name, &mut rows).await;
     let has_workflows = match (&sha, rows.is_empty() && !actions_unavailable) {
@@ -657,6 +754,7 @@ pub async fn wait(
         has_workflows,
         actions_unavailable,
         awaiting_approval,
+        incomplete,
         last_error: last_error.as_deref(),
     });
     if let Some(err) = &fatal {
@@ -688,10 +786,12 @@ pub async fn run(args: crate::cli::pr::ChecksArgs, host: Option<&str>) -> Result
         progress: !args.json,
     };
     let (report, fatal) = wait(&ctx.client, &ctx.owner, &ctx.name, args.number, &cfg).await;
+    // The summary goes out on every exit path, errors included; the error
+    // itself follows on stderr.
     if args.json {
         output::print_json(&serde_json::to_value(&report)?)?;
-    } else if fatal.is_none() {
-        report.print_text();
+    } else {
+        print!("{}", report.text());
     }
     if let Some(err) = fatal {
         return Err(err);
@@ -768,16 +868,27 @@ mod tests {
     }
 
     #[test]
-    fn a_rerun_job_reports_its_latest_attempt() {
+    fn jobs_sharing_a_name_are_separate_checks() {
+        // Matrix legs: one row per job id, as Forgejo returns them.
         let rows = job_rows(
             &run(5, 7, "ci.yml", "running"),
-            vec![job(1, 1, "build", "failure"), job(2, 2, "build", "running")],
+            vec![job(1, 2, "build", "failure"), job(2, 1, "build", "success")],
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(judge(&rows), Some(Outcome::Failed));
+        assert_eq!(rows[0].job_id, Some(1));
+        assert_eq!(rows[0].run_number, Some(7));
+        assert_eq!(rows[0].label(), "ci / build (pull_request)");
+    }
+
+    #[test]
+    fn a_job_rerun_in_place_reports_its_latest_attempt() {
+        let rows = job_rows(
+            &run(5, 7, "ci.yml", "running"),
+            vec![job(1, 2, "build", "running"), job(1, 1, "build", "failure")],
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "running");
-        assert_eq!(rows[0].job_id, Some(2));
-        assert_eq!(rows[0].run_number, Some(7));
-        assert_eq!(rows[0].label(), "ci / build (pull_request)");
     }
 
     #[test]
@@ -853,6 +964,12 @@ mod tests {
         assert!(is_fatal(&api(403)));
         assert!(!is_fatal(&api(502)));
         assert!(!is_fatal(&api(429)));
+        assert!(!is_fatal(&api(404).context(RunPageLost)));
+        let decode = serde_json::from_str::<u8>("<html>").unwrap_err();
+        assert!(!is_fatal(
+            &anyhow::Error::new(decode).context("decoding JSON response")
+        ));
+        assert!(is_fatal(&anyhow::anyhow!("no repository")));
     }
 
     #[test]
@@ -865,6 +982,7 @@ mod tests {
             has_workflows: has,
             actions_unavailable: false,
             awaiting_approval: false,
+            incomplete: false,
             last_error: None,
         };
         assert!(notes(&cx(Some(true)))[0].contains("filters may exclude"));
@@ -882,6 +1000,7 @@ mod tests {
             has_workflows: None,
             actions_unavailable: false,
             awaiting_approval: false,
+            incomplete: false,
             last_error: None,
         });
         assert!(n
@@ -918,6 +1037,28 @@ mod tests {
         assert_eq!(code(Outcome::Failed), Some(1));
         assert_eq!(code(Outcome::Timeout), Some(EXIT_TIMEOUT));
         assert_eq!(code(Outcome::NoChecks), Some(EXIT_NO_CHECKS));
+    }
+
+    #[test]
+    fn an_error_report_still_prints_its_table_and_notes() {
+        let mut check = row("running");
+        check.run_number = Some(7);
+        let report = Report {
+            outcome: Outcome::Error,
+            pr: 1,
+            head_sha: Some("abcdef0123".into()),
+            elapsed_seconds: 5,
+            restarts: 0,
+            passed: 0,
+            failed: 0,
+            pending: 1,
+            checks: vec![check],
+            notes: vec!["token refused".into()],
+        };
+        let text = report.text();
+        assert!(text.contains("stopped on an error on abcdef0"));
+        assert!(text.contains("#7"));
+        assert!(text.contains("note: token refused"));
     }
 
     // End-to-end waits against a mock server. Times are milliseconds so the
@@ -1039,10 +1180,11 @@ mod tests {
         )
         .await;
 
-        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 2_000)).await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 300)).await;
         assert!(fatal.is_none(), "{fatal:?}");
         assert_eq!(report.outcome, Outcome::Success);
         assert_eq!(report.checks.len(), 3);
+
         assert_eq!(report.head_sha.as_deref(), Some(SHA));
         assert!(report
             .notes
@@ -1213,7 +1355,7 @@ mod tests {
             ]),
         )
         .await;
-        let (report, _) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 2_000)).await;
+        let (report, _) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 300)).await;
         assert_eq!(report.outcome, Outcome::Success);
         assert_eq!(report.restarts, 1);
         assert_eq!(report.head_sha.as_deref(), Some(SHA));
@@ -1246,9 +1388,167 @@ mod tests {
             ]),
         )
         .await;
-        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(20_000, 10_000)).await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(20_000, 300)).await;
         assert!(fatal.is_none(), "{fatal:?}");
         assert_eq!(report.outcome, Outcome::Success);
+    }
+
+    async fn mount_runs_once(server: &MockServer, runs: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(runs_body(runs))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_runs(server: &MockServer, runs: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(runs_body(runs))
+            .mount(server)
+            .await;
+    }
+
+    fn one_job(id: u64, status: &str) -> serde_json::Value {
+        serde_json::json!([{"id": id, "attempt": 1, "name": "build", "status": status}])
+    }
+
+    #[tokio::test]
+    async fn a_green_run_does_not_pass_before_a_late_run_appears_and_fails() {
+        // The push run is green at once; the pull_request run is created
+        // after the test merge, one poll later, and fails.
+        let server = server_with_pr(SHA).await;
+        mount_runs_once(&server, serde_json::json!([sha_run(1, "a.yml", "success")])).await;
+        mount_runs(
+            &server,
+            serde_json::json!([
+                sha_run(1, "a.yml", "success"),
+                sha_run(2, "b.yml", "failure")
+            ]),
+        )
+        .await;
+        mount_jobs(&server, 1, one_job(10, "success")).await;
+        mount_jobs(&server, 2, one_job(20, "failure")).await;
+        let (report, _) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 300)).await;
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!((report.passed, report.failed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_list_never_passes_and_says_why() {
+        // The server ignores `page`: every page repeats, so the reader stops
+        // without reaching total_count.
+        let server = server_with_pr(SHA).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [sha_run(1, "a.yml", "success")], "total_count": 500
+            })))
+            .mount(&server)
+            .await;
+        mount_jobs(&server, 1, one_job(10, "success")).await;
+        let (report, _) = wait(&client(&server), "o", "r", 9, &cfg(300, 50)).await;
+        assert_eq!(report.outcome, Outcome::Timeout);
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("not every run for abc1234 could be read")));
+    }
+
+    #[tokio::test]
+    async fn a_run_rerun_mid_wait_is_read_again_not_served_from_cache() {
+        let server = server_with_pr(SHA).await;
+        mount_runs_once(&server, serde_json::json!([sha_run(1, "a.yml", "success")])).await;
+        mount_runs(&server, serde_json::json!([sha_run(1, "a.yml", "running")])).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs/1/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_job(10, "success")))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_jobs(&server, 1, one_job(10, "failure")).await;
+        let (report, _) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 300)).await;
+        assert_eq!(report.outcome, Outcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_lost_later_page_of_runs_is_retried() {
+        let server = server_with_pr(SHA).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [sha_run(1, "a.yml", "success")], "total_count": 60
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .and(query_param("page", "2"))
+            .respond_with(runs_body(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        mount_jobs(&server, 1, one_job(10, "success")).await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 200)).await;
+        assert!(fatal.is_none(), "{fatal:?}");
+        assert_eq!(report.outcome, Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_response_that_does_not_decode_is_retried() {
+        let server = server_with_pr(SHA).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_runs(&server, serde_json::json!([sha_run(1, "a.yml", "success")])).await;
+        mount_jobs(&server, 1, one_job(10, "success")).await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 200)).await;
+        assert!(fatal.is_none(), "{fatal:?}");
+        assert_eq!(report.outcome, Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_403_on_runs_falls_back_to_commit_statuses() {
+        let server = MockServer::start().await;
+        mount_pr(&server, SHA).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/actions/runs"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/repos/o/r/commits/{SHA}/status")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "state": "success", "sha": SHA, "total_count": 1, "statuses": [{
+                    "status": "success", "context": "ci / build (pull_request)",
+                    "target_url": "https://forge.example/o/r/actions/runs/3/jobs/0"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let (report, fatal) = wait(&client(&server), "o", "r", 9, &cfg(5_000, 100)).await;
+        assert!(fatal.is_none(), "{fatal:?}");
+        assert_eq!(report.outcome, Outcome::Success);
+        assert_eq!(report.checks.len(), 1);
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("Actions runs could not be read")));
     }
 
     #[tokio::test]

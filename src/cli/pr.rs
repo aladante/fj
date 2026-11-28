@@ -399,7 +399,8 @@ pub struct ChecksArgs {
     /// Give up after this long and exit 6 with the current summary
     #[arg(long, default_value = "30m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
     pub timeout: u64,
-    /// How long to wait for any check to appear before exiting 7
+    /// How long to wait for any check to appear before exiting 7. A pass also
+    /// waits this long after the last new run appeared, for late runs
     #[arg(long, default_value = "2m", value_name = "DURATION", value_parser = crate::cli::pr_checks_watch::parse_wait, requires = "watch")]
     pub grace: u64,
     /// Accepted for gh compatibility; `--watch` always fails fast
@@ -420,9 +421,16 @@ impl ChecksArgs {
 const CHECKS_WATCH_HELP: &str = "\
 With --watch, a check is every job of the newest Actions run per workflow and
 event on the head commit, plus commit statuses posted by anything other than
-this repository's Actions. Reruns count by their latest attempt. Skipped jobs
-count as passing. If the head moves during the wait, the wait restarts on the
-new commit.
+this repository's Actions. Jobs are counted by id, so matrix legs that share
+a name are separate checks, and a rerun job counts by its latest attempt.
+Skipped jobs count as passing. If the head moves during the wait, the wait
+restarts on the new commit.
+
+A pass is reported only once the head has been watched for --grace and no new
+run or status has appeared for another --grace, because Forgejo creates a pull
+request's runs after its test merge and a push run can be green before they
+exist. A failure is reported at once. If not every run for the commit could be
+read, the wait never reports a pass.
 
 Exit codes with --watch:
   0  every check passed
@@ -432,8 +440,9 @@ Exit codes with --watch:
   7  no check appeared within --grace
   3, 4  the pull request was not found, or the token was refused
 
-Server errors and network failures while polling are retried with backoff
-until --timeout; they never end the wait early.";
+Server errors, network failures and responses that do not decode are retried
+with backoff until --timeout; they never end the wait early. When Actions runs
+cannot be read (404 or 403), commit statuses are judged instead.";
 
 #[derive(Debug, Args)]
 pub struct UpdateBranchArgs {

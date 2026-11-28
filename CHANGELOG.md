@@ -13,6 +13,8 @@ All notable changes will be recorded here. The format follows
   `6` `--timeout` passed, `7` nothing reported within `--grace`. It fails fast,
   counts skipped jobs as passing, judges reruns by their latest attempt, restarts
   when the head moves, and retries server and network errors until the timeout.
+  A pass waits until no new run has appeared for `--grace`, so runs created after
+  the test merge are not missed.
   `--json` carries an `outcome` field so a failed check is distinguishable from fj
   itself failing. See `docs/exit-codes.md`.
 

@@ -50,8 +50,9 @@ impl ShaRun {
 pub struct ShaRuns {
     pub runs: Vec<ShaRun>,
     pub complete: bool,
-    /// The server answered 404: Actions is off for the repository, or the
-    /// route does not exist. Commit statuses are then the only source.
+    /// The first page answered 404 or 403: Actions is off for the
+    /// repository, the route does not exist, or the token cannot see runs.
+    /// Commit statuses are then the only source.
     pub unavailable: bool,
 }
 
@@ -86,7 +87,12 @@ pub async fn runs_for_sha(
         ];
         let list: RunPage = match client.json(Method::GET, &path, &query, None::<&()>).await {
             Ok(list) => list,
-            Err(err) if page == 1 && is_status(&err, StatusCode::NOT_FOUND) => {
+            // Actions off, the route missing, or runs hidden from this token.
+            Err(err)
+                if page == 1
+                    && (is_status(&err, StatusCode::NOT_FOUND)
+                        || is_status(&err, StatusCode::FORBIDDEN)) =>
+            {
                 out.unavailable = true;
                 out.complete = true;
                 return Ok(out);
@@ -256,18 +262,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_404_means_actions_is_unavailable_not_an_error() {
+    async fn a_404_or_403_on_the_first_page_means_actions_is_unavailable() {
         use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for code in [404, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&server)
+                .await;
+            let got = runs_for_sha(&client(&server).await, "o", "r", "abc", 4)
+                .await
+                .unwrap();
+            assert!(got.unavailable && got.runs.is_empty(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_404_on_a_later_page_is_an_error_for_the_caller_to_retry() {
+        use wiremock::matchers::{method, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("GET"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [{"id": 1, "commit_sha": "abc"}], "total_count": 60
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("page", "2"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
-        let got = runs_for_sha(&client(&server).await, "o", "r", "abc", 4)
+        let err = runs_for_sha(&client(&server).await, "o", "r", "abc", 4)
             .await
-            .unwrap();
-        assert!(got.unavailable && got.runs.is_empty());
+            .unwrap_err();
+        assert!(is_status(&err, StatusCode::NOT_FOUND));
     }
 
     #[test]
