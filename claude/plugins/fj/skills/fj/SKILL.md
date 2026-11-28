@@ -21,7 +21,7 @@ fj auth login --host <host>      # PAT setup; token in keychain
 fj auth login --fjord            # Fjord Account setup; then pick an instance
 fj auth status                   # which hosts you're signed in to
 fj --version
-fj --help                        # 29 top-level subcommands
+fj --help                        # 35 top-level subcommands
 ```
 
 Inside a clone, `fj` infers the repo from `git remote -v` (prefers
@@ -36,14 +36,23 @@ override.
 | `issue` | list, view, create, edit, close, reopen, comment, edit-comment, delete-comment, develop |
 | `pr` | list, view, create, edit, diff, commits, files, checks, ready, review, request-review, status, checkout, merge, close |
 | `release` | list, view, create, edit, delete, upload, download, delete-asset |
-| `label` | list, create, edit, delete |
-| `milestone` | list, view, create, edit, close, delete, assign |
-| `run` / `secret` / `variable` | Forgejo Actions workflows + their config |
+| `tag` | list, view, create, delete |
+| `label` | list, create, edit, delete, clone (copy labels from another repo) |
+| `milestone` | list, view, create, edit, close, reopen, delete, assign |
+| `run` | list, view, logs, watch, download, rerun, cancel (Forgejo Actions runs) |
+| `workflow` | list, view, run (`workflow_dispatch`), enable, disable |
+| `secret` / `variable` | Actions secrets and variables |
+| `stack` | new, sync, split, review, absorb, ship (stacked branches and PRs) |
+| `work` | context, resume, continue (your working session) |
+| `agent` | review, fix, explain (needs an AI backend; see below) |
 | `search` | repos, issues, prs, users |
 | `browse` | open the current repo (or a path within it) in $BROWSER |
-| `status` | notifications inbox |
+| `status` | notifications inbox; read, unsubscribe, mute, unmute, muted |
 | `protect` / `hook` | branch protection rules, webhooks |
+| `org` / `profile` / `ssh-key` / `gpg-key` | org and account management |
 | `api` | raw HTTP escape hatch with `-X`, `-f`, `-F`, `-H`, `-q`, `--paginate`, `--include` |
+
+Run `fj <group> --help` for the full list; this table is not exhaustive.
 
 ## Global flags
 
@@ -85,9 +94,12 @@ fj pr list -R foo/bar --json --json-fields number,title,head.label
 ### Auto-pagination
 
 `fj api --paginate` follows `Link: rel=next` and concatenates results.
-For list commands (`fj pr list -L 200`, etc.), pagination is implicit:
-when `-L > 50` (Forgejo's per-page cap) the CLI walks pages
-transparently.
+List commands default to `-L 30`, and the server may cap a large `-L`.
+Pass `--paginate` to fetch every page:
+
+```sh
+fj pr list -R foo/bar --state all --paginate --json --json-fields number,title
+```
 
 ### Body input
 
@@ -142,6 +154,50 @@ fj release upload v1.2.3 dist/extra.txt
 fj release view v1.2.3 --json
 ```
 
+### Follow a CI run
+
+```sh
+fj run list --branch my-branch --json --json-fields run_number,status,conclusion
+fj run watch 1234 --exit-status                     # stream logs; nonzero unless success
+fj run view 1234 --log-failed                       # only the steps that failed
+fj run rerun 1234 --failed                          # failed jobs and their dependents
+fj workflow run ci.yml --ref my-branch -f key=value --watch
+```
+
+Run numbers are the `#` column of `fj run list`. Job indexes (`-j`) are
+0-based, in the order `fj run view` shows them.
+
+### Stacked PRs
+
+```sh
+fj stack new "parser rewrite"                       # start a stack off the default branch
+fj stack sync --dry-run                             # preview pushes and PR updates
+fj stack sync                                       # push branches, open or update PRs
+fj stack review                                     # each entry and its review state
+fj stack ship                                       # merge ready entries bottom-up
+```
+
+`fj stack ship` is a sequence, not an atomic land: it checks the whole
+stack (ancestry, heads, approvals, CI) before the first merge and stops
+cleanly if something shifts, so a failure part-way leaves the lower
+entries merged. Re-running skips what's already merged. `fj work context`
+shows the current branch, stack and in-flight changes.
+
+### AI-assisted review
+
+```sh
+fj agent review                                     # the working-tree diff
+fj agent review --pr 42 --json
+fj agent fix --dry-run                              # plan only
+fj agent explain src/main.rs
+```
+
+`fj agent` needs a backend set through `FJ_AGENT_PROVIDER`,
+`FJ_AGENT_API_KEY` and `FJ_AGENT_MODEL`. With none set it fails with
+"agent backend not configured". It never reuses the forge token, and it
+redacts secrets before sending anything. `fj agent fix --pr` commits,
+pushes and opens a PR, so confirm with the user before running it.
+
 ### Search
 
 ```sh
@@ -155,6 +211,7 @@ fj search repos "rust forgejo"
 fj status                                           # unread inbox
 fj status --all                                     # include read
 fj status --mark-read                               # mark all as read
+fj status mute owner/name                           # hide a noisy repo's threads
 ```
 
 ### Raw API
