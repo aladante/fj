@@ -172,6 +172,33 @@ impl Hosts {
         super::profile_publish::save(self)
     }
 
+    /// The Fjord instance URLs this config holds: each Fjord Account host's
+    /// cached instance URL and those of its profiles. These are the
+    /// destinations `metadata::route` matches an inferred clone host against,
+    /// and the only relationship between a gateway and a forge that the config
+    /// establishes.
+    pub fn fjord_instance_urls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (name, host) in &self.hosts {
+            out.extend(
+                host.fjord_account
+                    .iter()
+                    .filter_map(|f| f.default_instance_public_url.clone()),
+            );
+            if let Some(set) = self.accounts.get(name) {
+                for profile in set.profiles.values() {
+                    out.extend(
+                        profile
+                            .fjord
+                            .iter()
+                            .filter_map(|f| f.default_instance_public_url.clone()),
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// Resolve which hostname to use given an explicit override (e.g. from `--host`).
     pub fn resolve_host<'a>(&'a self, explicit: Option<&'a str>) -> Result<&'a str> {
         if let Some(h) = explicit {
